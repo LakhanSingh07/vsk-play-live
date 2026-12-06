@@ -1,0 +1,1327 @@
+"""Authoritative single-process multiplayer game server for VSK PLAY.
+
+Supports 5 varied interactive VSK mini-game mechanics (Data Shield drag-drop,
+Spot the Gap ray-casted polygon lasso, Wire the 6A Hub node connections,
+Data Pipeline sequence builder, and Role & Phish 3-zone triage) with real-time
+WebSocket progress sync, mixed-State/UT teams, and animated mascot racing.
+"""
+from __future__ import annotations
+
+import asyncio
+import collections
+import csv
+import hashlib
+import hmac
+import io
+import json
+import math
+import os
+import random
+import secrets
+import socket
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any
+
+import qrcode
+from aiohttp import WSMsgType, web
+from openpyxl import Workbook
+from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
+from xml.sax.saxutils import escape
+
+BASE = Path(__file__).resolve().parent
+CONTENT = json.loads((BASE / "data" / "content.json").read_text(encoding="utf-8"))
+
+DB_PATH = os.getenv("VSK_DB", str(BASE / "vsk_play.db"))
+Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+DB = sqlite3.connect(DB_PATH, isolation_level=None)
+DB.row_factory = sqlite3.Row
+# Reset schema cleanly if upgrading schema version from v2 -> v3 on a dev db
+ver = DB.execute("PRAGMA user_version").fetchone()[0]
+if ver and ver < 3:
+    for tbl in ("answers", "team_round_scores", "events", "players", "rooms"):
+        DB.execute(f"DROP TABLE IF EXISTS {tbl}")
+DB.executescript((BASE / "schema.sql").read_text(encoding="utf-8"))
+
+HOST_KEY = os.getenv("VSK_HOST_KEY") or secrets.token_urlsafe(12)
+
+WS_HUB: dict[str, dict[int, dict[str, Any]]] = collections.defaultdict(dict)
+LIVE_STICKERS: dict[str, collections.deque] = collections.defaultdict(lambda: collections.deque(maxlen=20))
+# Ephemeral live progress: room -> q_idx -> player_id -> (done, total)
+LIVE_PROGRESS: dict[str, dict[int, dict[str, tuple[int, int]]]] = collections.defaultdict(
+    lambda: collections.defaultdict(dict)
+)
+RATE_LIMIT: dict[tuple, collections.deque] = collections.defaultdict(collections.deque)
+BOT_TASKS: dict[str, list[asyncio.Task]] = collections.defaultdict(list)
+
+
+def rows(sql: str, *args: Any) -> list[dict[str, Any]]:
+    return [dict(r) for r in DB.execute(sql, args)]
+
+
+def fail(msg: str, status: int = 400) -> None:
+    raise web.HTTPBadRequest(text=msg) if status == 400 else web.HTTPForbidden(text=msg)
+
+
+def require(cond: bool, msg: str) -> None:
+    if not cond:
+        fail(msg)
+
+
+def is_host(req: web.Request) -> bool:
+    supplied = req.headers.get("X-Host", "") or req.query.get("host_key", "")
+    return bool(supplied) and hmac.compare_digest(supplied, HOST_KEY)
+
+
+def require_host(req: web.Request) -> None:
+    if not is_host(req):
+        raise web.HTTPForbidden(text="Valid Moderator key required.")
+
+
+def public_origin(req: web.Request) -> str:
+    override = os.getenv("PUBLIC_ORIGIN", "").rstrip("/")
+    if override:
+        return override
+    proto = req.headers.get("X-Forwarded-Proto", req.scheme).split(",")[0].strip() or "http"
+    host = req.headers.get("X-Forwarded-Host", "").split(",")[0].strip() or req.host
+    return f"{proto}://{host}"
+
+
+def load_room(code: str) -> dict[str, Any]:
+    r = rows("SELECT config FROM rooms WHERE code=?", code)
+    if not r:
+        raise web.HTTPNotFound(text=f"Room {code} not found.")
+    return json.loads(r[0]["config"])
+
+
+def save_room(code: str, cfg: dict[str, Any]) -> None:
+    DB.execute(
+        "UPDATE rooms SET config=?, touched=? WHERE code=?",
+        (json.dumps(cfg), time.time(), code),
+    )
+
+
+def log_event(code: str, kind: str, payload: dict[str, Any]) -> None:
+    DB.execute(
+        "INSERT INTO events(room, kind, payload, created_at) VALUES(?,?,?,?)",
+        (code, kind, json.dumps(payload), time.time()),
+    )
+
+
+def get_player(req: web.Request, code: str, player_override: str | None = None) -> dict[str, Any] | None:
+    pid = player_override or req.headers.get("X-Player", "")
+    if not pid:
+        return None
+    res = rows("SELECT * FROM players WHERE room=? AND id=?", code, pid)
+    return res[0] if res else None
+
+
+def detect_lan_ips() -> list[str]:
+    ips = set()
+    try:
+        hostname = socket.gethostname()
+        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+            ip = info[4][0]
+            if not ip.startswith("127."):
+                ips.add(ip)
+    except OSError:
+        pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        if not ip.startswith("127."):
+            ips.add(ip)
+        s.close()
+    except OSError:
+        pass
+    return sorted(ips)
+
+
+def generate_gap_map(code: str, q_idx: int) -> dict[str, Any]:
+    """Deterministic district school scatter map (640x380) per room + question."""
+    seed = int(hashlib.sha256(f"{code}:{q_idx}:gap".encode()).hexdigest()[:12], 16)
+    rng = random.Random(seed)
+    w, h = 640, 380
+    cx = 140 + rng.random() * (w - 280)
+    cy = 105 + rng.random() * (h - 210)
+    pts = []
+    # 8 tight hidden cluster schools (<60% attendance)
+    for i in range(8):
+        ang = rng.random() * math.tau
+        rad = math.sqrt(rng.random()) * 46.0
+        pts.append({"id": i, "x": round(cx + math.cos(ang) * rad, 1), "y": round(cy + math.sin(ang) * rad, 1), "cluster": True, "low": True})
+    # 3 lone decoy low-attendance schools far from cluster
+    while len(pts) < 11:
+        x = 34 + rng.random() * (w - 68)
+        y = 34 + rng.random() * (h - 68)
+        if math.hypot(x - cx, y - cy) < 130:
+            continue
+        pts.append({"id": len(pts), "x": round(x, 1), "y": round(y, 1), "cluster": False, "low": True})
+    # 31 healthy mint schools (>=80% attendance)
+    while len(pts) < 42:
+        x = 28 + rng.random() * (w - 56)
+        y = 28 + rng.random() * (h - 56)
+        if math.hypot(x - cx, y - cy) < 74:
+            continue
+        pts.append({"id": len(pts), "x": round(x, 1), "y": round(y, 1), "cluster": False, "low": False})
+    return {"width": w, "height": h, "cx": round(cx, 1), "cy": round(cy, 1), "points": pts}
+
+
+def point_in_poly(x: float, y: float, poly: list[list[float]]) -> bool:
+    """Ray-casting point-in-polygon check."""
+    inside = False
+    n = len(poly)
+    if n < 3:
+        return False
+    j = n - 1
+    for i in range(n):
+        xi, yi = poly[i][0], poly[i][1]
+        xj, yj = poly[j][0], poly[j][1]
+        if (yi > y) != (yj > y) and x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-9) + xi:
+            inside = not inside
+        j = i
+    return inside
+
+
+def evaluate_submission(code: str, q_meta: dict[str, Any], payload: Any, mistakes: int) -> dict[str, Any]:
+    """Validate and grade any of the 5 interactive mini-game mechanics."""
+    q_type = q_meta["type"]
+    q_idx = q_meta["index"]
+    mistakes = max(0, min(30, int(mistakes or 0)))
+
+    if q_type in ("sort2", "sort3"):
+        expected = [it["target"] for it in q_meta["items"]]
+        require(isinstance(payload, list) and len(payload) == len(expected), "Complete sorting all cards.")
+        correct = sum(1 for a, b in zip(payload, expected) if a == b)
+        total_items = len(expected)
+        ratio = correct / total_items
+        return {
+            "correct": correct,
+            "total": total_items,
+            "mistakes": mistakes,
+            "ratio": ratio,
+            "clean": (correct == total_items and mistakes == 0),
+        }
+
+    if q_type == "wire":
+        n = len(q_meta["nodes"])
+        require(isinstance(payload, list) and len(payload) == n, "Connect all 6 hub streams.")
+        correct = sum(1 for i, val in enumerate(payload) if val == i)
+        return {
+            "correct": correct,
+            "total": n,
+            "mistakes": mistakes,
+            "ratio": correct / n,
+            "clean": (correct == n and mistakes == 0),
+        }
+
+    if q_type == "order":
+        n = len(q_meta["steps"])
+        require(isinstance(payload, list) and len(payload) == n, "Place all 5 pipeline steps.")
+        correct = sum(1 for i, val in enumerate(payload) if val == i)
+        return {
+            "correct": correct,
+            "total": n,
+            "mistakes": mistakes,
+            "ratio": correct / n,
+            "clean": (correct == n and mistakes == 0),
+        }
+
+    if q_type == "lasso":
+        gmap = generate_gap_map(code, q_idx)
+        pts = gmap["points"]
+        if isinstance(payload, dict) and isinstance(payload.get("poly"), list) and len(payload["poly"]) >= 4:
+            poly = payload["poly"][:200]
+            caught_cluster = sum(1 for p in pts if p["cluster"] and point_in_poly(p["x"], p["y"], poly))
+            caught_extra = sum(1 for p in pts if not p["cluster"] and point_in_poly(p["x"], p["y"], poly))
+        elif isinstance(payload, dict) and isinstance(payload.get("selectedIds"), list):
+            sel = set(int(i) for i in payload["selectedIds"])
+            caught_cluster = sum(1 for p in pts if p["cluster"] and p["id"] in sel)
+            caught_extra = sum(1 for p in pts if not p["cluster"] and p["id"] in sel)
+        else:
+            fail("Draw a closed loop around the school cluster.")
+            return {}
+
+        require(caught_cluster >= 6 and caught_extra <= 6, f"Caught {caught_cluster}/8 gap schools and {caught_extra} extras — tighten your loop!")
+        ratio = max(0.35, min(1.0, (caught_cluster / 8.0) - (caught_extra * 0.06)))
+        return {
+            "correct": caught_cluster,
+            "total": 8,
+            "extra": caught_extra,
+            "mistakes": mistakes,
+            "ratio": ratio,
+            "clean": (caught_cluster == 8 and caught_extra == 0 and mistakes == 0),
+        }
+
+    fail("Unknown challenge mechanic.")
+    return {}
+
+
+def assign_team(roster: list[dict[str, Any]], state: str, role: str, team_mode: str = "mixed") -> int:
+    """Assign player to one of 6 mascot squads according to room team_mode."""
+    if team_mode == "state_cluster":
+        min_size = min((sum(1 for p in roster if p["team"] == t) for t in range(6)), default=0)
+        eligible = [t for t in range(6) if sum(1 for p in roster if p["team"] == t) <= min_size + 3]
+        same_state_team = next((t for t in eligible if any(p["team"] == t and p["state"] == state for p in roster)), None)
+        if same_state_team is not None:
+            return same_state_team
+        return min(eligible, key=lambda t: (sum(1 for p in roster if p["team"] == t), t))
+
+    return min(
+        range(6),
+        key=lambda t: (
+            sum(1 for p in roster if p["team"] == t),
+            sum(1 for p in roster if p["team"] == t and p["state"] == state),
+            sum(1 for p in roster if p["team"] == t and p["role"] == role),
+            t,
+        ),
+    )
+
+
+def compute_and_lock_team_scores(code: str, q_idx: int) -> None:
+    existing = rows("SELECT team FROM team_round_scores WHERE room=? AND q_idx=?", code, q_idx)
+    if existing:
+        return
+    players = rows("SELECT id, team FROM players WHERE room=?", code)
+    answers = rows("SELECT player_id, meta, total_pts FROM answers WHERE room=? AND q_idx=?", code, q_idx)
+    ans_map = {a["player_id"]: a["total_pts"] for a in answers}
+    full_set = {a["player_id"] for a in answers if not json.loads(a["meta"] or "{}").get("partial")}
+
+    for team_idx in range(6):
+        members = [p["id"] for p in players if p["team"] == team_idx]
+        m_count = len(members)
+        if m_count == 0:
+            avg = synergy = sub_count = 0
+        else:
+            scores = [ans_map[m] for m in members if m in ans_map]
+            sub_count = len(scores)
+            full_count = sum(1 for m in members if m in full_set)
+            avg = round(sum(scores) / m_count) if sub_count else 0
+            synergy = 50 if (full_count == m_count and m_count > 0) else 0
+        total = avg + synergy
+        DB.execute(
+            "INSERT OR IGNORE INTO team_round_scores VALUES(?,?,?,?,?,?,?,?)",
+            (code, q_idx, team_idx, avg, synergy, total, sub_count, m_count),
+        )
+
+
+def current_team_standings(code: str, cfg: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    players = rows("SELECT id, name, state, role, team, is_bot, joined_at FROM players WHERE room=? ORDER BY joined_at ASC", code)
+    q_idx = cfg["q_idx"]
+    phase = cfg["phase"]
+    q_answers = rows("SELECT player_id, meta, total_pts FROM answers WHERE room=? AND q_idx=?", code, q_idx)
+    q_ans_set = {a["player_id"] for a in q_answers}
+    q_partial_set = {a["player_id"] for a in q_answers if json.loads(a["meta"] or "{}").get("partial")}
+    q_full_set = q_ans_set - q_partial_set
+    prog_map = LIVE_PROGRESS.get(code, {}).get(q_idx, {})
+
+    locked_rows = rows(
+        "SELECT team, SUM(total_pts) AS cum_pts FROM team_round_scores WHERE room=? GROUP BY team",
+        code,
+    )
+    cum_map = {r["team"]: r["cum_pts"] for r in locked_rows}
+
+    last_round_rows = rows(
+        "SELECT team, total_pts FROM team_round_scores WHERE room=? AND q_idx=?",
+        code,
+        q_idx,
+    )
+    last_round_map = {r["team"]: r["total_pts"] for r in last_round_rows}
+
+    all_ans = rows(
+        "SELECT p.team, a.meta, a.elapsed_ms FROM answers a JOIN players p ON a.player_id=p.id AND a.room=p.room WHERE a.room=?",
+        code,
+    )
+    acc_by_team: dict[int, list[float]] = collections.defaultdict(list)
+    rt_by_team: dict[int, list[int]] = collections.defaultdict(list)
+    for a in all_ans:
+        m = json.loads(a["meta"] or "{}")
+        mistakes = m.get("mistakes", 0)
+        ratio = m.get("ratio", 1.0)
+        acc_pct = max(0.0, min(100.0, ratio * 100.0 - mistakes * 6.0))
+        acc_by_team[a["team"]].append(acc_pct)
+        rt_by_team[a["team"]].append(a["elapsed_ms"])
+
+    standings = []
+    for t in CONTENT["teams"]:
+        ti = t["index"]
+        members = [p for p in players if p["team"] == ti]
+        states = sorted({p["state"] for p in members})
+        roles = sorted({p["role"] for p in members if p["role"]})
+        submitted_now = sum(1 for p in members if p["id"] in q_ans_set)
+        full_now = sum(1 for p in members if p["id"] in q_full_set)
+        partial_now = sum(1 for p in members if p["id"] in q_partial_set)
+        playing_now = sum(1 for p in members if p["id"] not in q_ans_set and p["id"] in prog_map and prog_map[p["id"]][0] > 0)
+        waiting_now = max(0, len(members) - submitted_now - playing_now)
+
+        latest_join = None
+        if members:
+            last_m = members[-1]
+            latest_join = {"name": last_m["name"], "state": last_m["state"]}
+
+        roster_sample = []
+        # Prioritize human players and active progress in the live tracker sample
+        ordered_m = sorted(
+            members,
+            key=lambda m: (m["is_bot"], m["id"] not in q_ans_set, m["id"] not in prog_map, -m["joined_at"]),
+        )
+        for m in ordered_m[:6]:
+            fin = m["id"] in q_ans_set
+            dn, tot = prog_map.get(m["id"], (0, 6))
+            roster_sample.append({
+                "name": m["name"],
+                "state": m["state"],
+                "finished": fin,
+                "done": tot if fin else dn,
+                "total": tot,
+            })
+
+        if members:
+            member_pcts = []
+            for p in members:
+                if p["id"] in q_ans_set:
+                    member_pcts.append(1.0)
+                elif p["id"] in prog_map:
+                    dn, tot = prog_map[p["id"]]
+                    member_pcts.append(min(0.95, dn / max(1, tot)))
+                else:
+                    member_pcts.append(0.0)
+            live_progress_pct = round(sum(member_pcts) / len(members) * 100)
+        else:
+            live_progress_pct = 0
+
+        standings.append({
+            "teamIndex": ti,
+            "id": t["id"],
+            "name": t["name"],
+            "mascot": t["mascot"],
+            "pillar": t["pillar"],
+            "tagline": t["tagline"],
+            "color": t["color"],
+            "dark": t["dark"],
+            "soft": t["soft"],
+            "memberCount": len(members),
+            "uniqueStates": len(states),
+            "states": states,
+            "roles": roles,
+            "latestJoin": latest_join,
+            "submittedNow": submitted_now,
+            "fullNow": full_now,
+            "partialNow": partial_now,
+            "playingNow": playing_now,
+            "waitingNow": waiting_now,
+            "rosterSample": roster_sample,
+            "liveProgressPct": live_progress_pct,
+            "score": int(cum_map.get(ti, 0)),
+            "lastGain": int(last_round_map.get(ti, 0)) if phase in ("reveal", "podium") or cfg["round"] == 2 else 0,
+            "avgAccuracyPct": round(sum(acc_by_team[ti]) / len(acc_by_team[ti]), 1) if acc_by_team[ti] else 0.0,
+            "avgResponseMs": round(sum(rt_by_team[ti]) / len(rt_by_team[ti])) if rt_by_team[ti] else 0,
+        })
+
+    ranked = sorted(standings, key=lambda x: (-x["score"], -x["avgAccuracyPct"], -x["memberCount"], x["teamIndex"]))
+    prev_ranks = cfg.get("prev_team_ranks", {})
+    for rank, item in enumerate(ranked, 1):
+        item["rank"] = rank
+        prev = prev_ranks.get(str(item["teamIndex"]))
+        item["rankDelta"] = (prev - rank) if (prev is not None and item["score"] > 0) else 0
+    return standings, ranked
+
+
+def build_snapshot(code: str, cfg: dict[str, Any], view: str = "play", player: dict[str, Any] | None = None) -> dict[str, Any]:
+    now = time.time()
+    players = rows("SELECT id, name, state, role, team, is_bot, last_seen FROM players WHERE room=? ORDER BY joined_at ASC", code)
+    state_counts = collections.Counter(p["state"] for p in players)
+    role_counts = collections.Counter(p["role"] for p in players)
+
+    q_idx = cfg["q_idx"]
+    phase = cfg["phase"]
+    q_meta = dict(CONTENT["questions"][q_idx])
+    if q_meta["type"] == "lasso":
+        gmap = generate_gap_map(code, q_idx)
+        # Do not expose exact cluster flag until reveal on play/led
+        show_cluster = (phase in ("reveal", "podium")) or (cfg["round"] == 2) or (view == "host")
+        q_meta["map"] = {
+            "width": gmap["width"],
+            "height": gmap["height"],
+            "cx": gmap["cx"] if show_cluster else None,
+            "cy": gmap["cy"] if show_cluster else None,
+            "points": [
+                {
+                    "id": p["id"],
+                    "x": p["x"],
+                    "y": p["y"],
+                    "low": p["low"],
+                    **({"cluster": p["cluster"]} if show_cluster else {}),
+                }
+                for p in gmap["points"]
+            ],
+        }
+
+    q_answers = rows("SELECT * FROM answers WHERE room=? AND q_idx=?", code, q_idx)
+    submitted_count = len(q_answers)
+    total_players = len(players)
+    online_count = sum(1 for p in players if (now - p["last_seen"]) < 45 or p["is_bot"])
+    standings, ranked = current_team_standings(code, cfg)
+
+    reveal_data = None
+    if phase in ("reveal", "podium") or (view in ("host", "analytics") and q_answers):
+        metas = [json.loads(a["meta"] or "{}") for a in q_answers]
+        full_count = sum(1 for m in metas if not m.get("partial"))
+        partial_count = sum(1 for m in metas if m.get("partial"))
+        clean_count = sum(1 for m in metas if m.get("clean"))
+        avg_mistakes = round(sum(m.get("mistakes", 0) for m in metas) / len(metas), 1) if metas else 0.0
+        avg_time_s = round(sum(a["elapsed_ms"] for a in q_answers) / len(q_answers) / 1000.0, 1) if q_answers else 0.0
+        fastest_ms = min((a["elapsed_ms"] for a in q_answers), default=0)
+        reveal_data = {
+            "qIdx": q_idx,
+            "responses": len(q_answers),
+            "fullCount": full_count,
+            "partialCount": partial_count,
+            "missedCount": max(0, total_players - full_count - partial_count),
+            "cleanSweeps": clean_count,
+            "cleanRatePct": round(clean_count / max(1, full_count) * 100) if full_count else 0,
+            "avgMistakes": avg_mistakes,
+            "avgTimeSec": avg_time_s,
+            "fastestSec": round(fastest_ms / 1000.0, 1) if fastest_ms else None,
+        }
+
+    me = None
+    if player:
+        my_answers = rows("SELECT * FROM answers WHERE room=? AND player_id=? ORDER BY q_idx ASC", code, player["id"])
+        my_ans_map = {a["q_idx"]: a for a in my_answers}
+        total_my_score = sum(a["total_pts"] for a in my_answers)
+        cur_ans = my_ans_map.get(q_idx)
+        cur_formatted = None
+        if cur_ans:
+            m = json.loads(cur_ans["meta"] or "{}")
+            cur_formatted = {
+                "elapsedMs": cur_ans["elapsed_ms"],
+                "accuracyPts": cur_ans["accuracy_pts"],
+                "speedPts": cur_ans["speed_pts"],
+                "streakPts": cur_ans["streak_pts"],
+                "totalPts": cur_ans["total_pts"],
+                "mistakes": m.get("mistakes", 0),
+                "correct": m.get("correct", 0),
+                "total": m.get("total", 0),
+                "clean": m.get("clean", False),
+            }
+        me = {
+            "id": player["id"],
+            "name": player["name"],
+            "state": player["state"],
+            "role": player["role"],
+            "teamIndex": player["team"],
+            "totalScore": total_my_score,
+            "answeredCount": len(my_answers),
+            "currentAnswer": cur_formatted,
+        }
+
+    analytics_data = None
+    if view in ("analytics", "host"):
+        all_q_stats = []
+        for qi, qm in enumerate(CONTENT["questions"]):
+            qa = rows("SELECT meta, elapsed_ms FROM answers WHERE room=? AND q_idx=?", code, qi)
+            metas = [json.loads(x["meta"] or "{}") for x in qa]
+            clean_c = sum(1 for m in metas if m.get("clean"))
+            avg_m = round(sum(m.get("mistakes", 0) for m in metas) / len(metas), 1) if metas else None
+            avg_rt = round(sum(x["elapsed_ms"] for x in qa) / len(qa)) if qa else None
+            all_q_stats.append({
+                "index": qi,
+                "title": qm["title"],
+                "type": qm["type"],
+                "pillar": qm["pillar"],
+                "responses": len(qa),
+                "cleanSweeps": clean_c,
+                "cleanRatePct": round(clean_c / len(qa) * 100) if qa else 0,
+                "avgMistakes": avg_m,
+                "avgResponseMs": avg_rt,
+            })
+        recent_events = rows(
+            "SELECT id, kind, payload, created_at FROM events WHERE room=? ORDER BY id DESC LIMIT 18",
+            code,
+        )
+        for ev in recent_events:
+            ev["payload"] = json.loads(ev["payload"])
+        analytics_data = {
+            "statesMap": dict(state_counts),
+            "rolesMap": dict(role_counts),
+            "questions": all_q_stats,
+            "events": recent_events,
+            "botsCount": sum(1 for p in players if p["is_bot"]),
+            "humansCount": sum(1 for p in players if not p["is_bot"]),
+        }
+
+    return {
+        "code": code,
+        "serverTime": now,
+        "config": cfg,
+        "question": q_meta,
+        "totalQuestions": len(CONTENT["questions"]),
+        "stats": {
+            "totalPlayers": total_players,
+            "onlinePlayers": online_count,
+            "uniqueStates": len(state_counts),
+            "submittedCurrent": submitted_count,
+        },
+        "statesRollCall": [
+            {"state": st, "count": cnt}
+            for st, cnt in sorted(state_counts.items(), key=lambda x: (-x[1], x[0]))
+        ],
+        "teams": standings,
+        "leaderboard": ranked,
+        "reveal": reveal_data,
+        "me": me,
+        "recentStickers": list(LIVE_STICKERS[code])[-8:],
+        "analytics": analytics_data,
+    }
+
+
+async def broadcast_room(code: str, extra: dict[str, Any] | None = None) -> None:
+    clients = list(WS_HUB.get(code, {}).values())
+    if not clients:
+        return
+    try:
+        cfg = load_room(code)
+    except web.HTTPNotFound:
+        return
+
+    cache: dict[tuple[str, str], str] = {}
+    dead = []
+    for client in clients:
+        ws = client["ws"]
+        if ws.closed:
+            dead.append(ws)
+            continue
+        view = client["view"]
+        pid = client["player_id"]
+        ck = (view, pid)
+        if ck not in cache:
+            p_rows = rows("SELECT * FROM players WHERE room=? AND id=?", code, pid) if pid else []
+            player = p_rows[0] if p_rows else None
+            snap = build_snapshot(code, cfg, view=view, player=player)
+            if extra:
+                snap["event"] = extra
+            cache[ck] = json.dumps({"type": "state", "data": snap})
+        try:
+            await ws.send_str(cache[ck])
+        except Exception:
+            dead.append(ws)
+
+    for ws in dead:
+        WS_HUB[code].pop(id(ws), None)
+
+
+async def broadcast_sticker(code: str, sticker_obj: dict[str, Any]) -> None:
+    LIVE_STICKERS[code].append(sticker_obj)
+    msg = json.dumps({"type": "sticker", "data": sticker_obj})
+    dead = []
+    for client in list(WS_HUB.get(code, {}).values()):
+        ws = client["ws"]
+        if ws.closed:
+            dead.append(ws)
+            continue
+        try:
+            await ws.send_str(msg)
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        WS_HUB[code].pop(id(ws), None)
+
+
+def transition_to_reveal(code: str, cfg: dict[str, Any], now: float) -> dict[str, Any]:
+    _, current_ranked = current_team_standings(code, cfg)
+    cfg["prev_team_ranks"] = {str(item["teamIndex"]): item["rank"] for item in current_ranked}
+
+    q_idx = cfg["q_idx"]
+    prog_map = LIVE_PROGRESS.get(code, {}).get(q_idx, {})
+    existing_ans = {a["player_id"] for a in rows("SELECT player_id FROM answers WHERE room=? AND q_idx=?", code, q_idx)}
+
+    DB.execute("BEGIN IMMEDIATE")
+    try:
+        # Award partial credit to any player who solved >=1 step before timer closed
+        for pid, (done, total) in prog_map.items():
+            if pid not in existing_ans and done > 0 and total > 0:
+                ratio = min(0.85, (done / total) * 0.85)
+                acc_pts = max(80, round(800 * ratio))
+                meta = {"correct": done, "total": total, "mistakes": 0, "ratio": ratio, "clean": False, "partial": True}
+                elapsed_ms = max(500, int((now - cfg.get("started_at", now)) * 1000))
+                DB.execute(
+                    "INSERT OR IGNORE INTO answers VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (code, pid, q_idx, json.dumps(meta), elapsed_ms, acc_pts, 0, 0, acc_pts, now),
+                )
+
+        compute_and_lock_team_scores(code, q_idx)
+        cfg["phase"] = "reveal"
+        cfg["paused"] = False
+        cfg["started_at"] = now
+        cfg["phase_end"] = (now + cfg["reveal_duration"]) if cfg["auto_advance"] else 0
+        cfg["last_burst_id"] = cfg.get("last_burst_id", 0) + 1
+        save_room(code, cfg)
+        log_event(code, "reveal", {"q_idx": q_idx})
+        DB.execute("COMMIT")
+    except Exception:
+        DB.execute("ROLLBACK")
+        raise
+    return cfg
+
+
+def advance_step(code: str, cfg: dict[str, Any], now: float) -> dict[str, Any]:
+    rnd = cfg["round"]
+    phase = cfg["phase"]
+    q_idx = cfg["q_idx"]
+    total_q = len(CONTENT["questions"])
+
+    if rnd == 0:
+        cfg.update(
+            round=1,
+            phase="countdown",
+            q_idx=0,
+            paused=False,
+            started_at=now,
+            phase_end=now + 3.0,
+            paused_left=0,
+        )
+        log_event(code, "countdown", {"round": 1})
+    elif rnd == 1 and phase == "countdown":
+        cfg.update(
+            phase="question",
+            paused=False,
+            started_at=now,
+            phase_end=now + cfg["q_duration"],
+            paused_left=0,
+        )
+        log_event(code, "question", {"q_idx": q_idx})
+    elif rnd == 1 and phase == "question":
+        return transition_to_reveal(code, cfg, now)
+    elif rnd == 1 and phase == "reveal":
+        if q_idx + 1 < total_q:
+            cfg.update(
+                q_idx=q_idx + 1,
+                phase="question",
+                paused=False,
+                started_at=now,
+                phase_end=now + cfg["q_duration"],
+                paused_left=0,
+            )
+            log_event(code, "question", {"q_idx": cfg["q_idx"]})
+        else:
+            cfg.update(
+                phase="podium",
+                paused=False,
+                started_at=now,
+                phase_end=(now + cfg["podium_duration"]) if cfg["auto_advance"] else 0,
+                paused_left=0,
+                last_burst_id=cfg.get("last_burst_id", 0) + 1,
+            )
+            log_event(code, "podium", {"round": 1})
+    elif rnd == 1 and phase == "podium":
+        cfg.update(
+            round=2,
+            phase="briefing",
+            paused=False,
+            started_at=now,
+            phase_end=0,
+            paused_left=0,
+        )
+        log_event(code, "round_transition", {"round": 2, "title": "The Suryapur Mystery"})
+    save_room(code, cfg)
+    return cfg
+
+
+def build_bot_payload(code: str, q_meta: dict[str, Any]) -> tuple[Any, int]:
+    q_type = q_meta["type"]
+    mistakes = random.choices([0, 0, 1, 2], weights=[45, 25, 20, 10])[0]
+    if q_type in ("sort2", "sort3"):
+        return [it["target"] for it in q_meta["items"]], mistakes
+    if q_type == "wire":
+        return list(range(len(q_meta["nodes"]))), mistakes
+    if q_type == "order":
+        return list(range(len(q_meta["steps"]))), mistakes
+    if q_type == "lasso":
+        gmap = generate_gap_map(code, q_meta["index"])
+        cluster_ids = [p["id"] for p in gmap["points"] if p["cluster"]]
+        if mistakes > 0:
+            cluster_ids = cluster_ids[:7]
+        return {"selectedIds": cluster_ids}, mistakes
+    return {}, 0
+
+
+async def schedule_bots_for_question(code: str, q_idx: int, q_duration: float) -> None:
+    bots = rows("SELECT id, team FROM players WHERE room=? AND is_bot=1", code)
+    if not bots:
+        return
+    q_meta = CONTENT["questions"][q_idx]
+
+    async def bot_play(bot_id: str, mid_delay: float, fin_delay: float) -> None:
+        await asyncio.sleep(mid_delay)
+        try:
+            cfg = load_room(code)
+            if cfg["round"] == 1 and cfg["phase"] == "question" and cfg["q_idx"] == q_idx and not cfg["paused"]:
+                LIVE_PROGRESS[code][q_idx][bot_id] = (3, 6)
+                await broadcast_room(code, {"kind": "progress"})
+        except Exception:
+            return
+
+        await asyncio.sleep(max(0.4, fin_delay - mid_delay))
+        try:
+            cfg = load_room(code)
+            if cfg["round"] != 1 or cfg["phase"] != "question" or cfg["q_idx"] != q_idx or cfg["paused"]:
+                return
+            now = time.time()
+            if now > cfg["phase_end"]:
+                return
+            payload, mistakes = build_bot_payload(code, q_meta)
+            record_answer(code, cfg, bot_id, q_idx, payload, mistakes, now)
+            await broadcast_room(code, {"kind": "answer"})
+        except Exception:
+            pass
+
+    tasks = []
+    for i, b in enumerate(bots):
+        fin = min(max(1.8, q_duration * 0.55), 1.6 + i * 0.32 + random.uniform(0.1, 0.7))
+        mid = fin * 0.45
+        tasks.append(asyncio.create_task(bot_play(b["id"], mid, fin)))
+    BOT_TASKS[code].extend(tasks)
+
+
+def record_answer(
+    code: str,
+    cfg: dict[str, Any],
+    player_id: str,
+    q_idx: int,
+    payload: Any,
+    mistakes: int,
+    now: float,
+) -> bool:
+    if rows("SELECT 1 FROM answers WHERE room=? AND player_id=? AND q_idx=?", code, player_id, q_idx):
+        return False
+
+    q_meta = CONTENT["questions"][q_idx]
+    grade = evaluate_submission(code, q_meta, payload, mistakes)
+    accuracy_pts = max(120, round(1000 * grade["ratio"] - grade["mistakes"] * 60))
+
+    elapsed_ms = max(250, int((now - cfg.get("started_at", now)) * 1000))
+    total_dur = max(1.0, float(cfg.get("q_duration", 35)))
+    remaining_ratio = max(0.0, min(1.0, (cfg["phase_end"] - now) / total_dur))
+    speed_pts = round(300 * remaining_ratio * grade["ratio"])
+    streak_pts = 150 if grade["clean"] else 0
+    total_pts = accuracy_pts + speed_pts + streak_pts
+
+    DB.execute("BEGIN IMMEDIATE")
+    try:
+        DB.execute(
+            "INSERT OR IGNORE INTO answers VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (code, player_id, q_idx, json.dumps(grade), elapsed_ms, accuracy_pts, speed_pts, streak_pts, total_pts, now),
+        )
+        LIVE_PROGRESS[code][q_idx][player_id] = (grade["total"], grade["total"])
+        p = rows("SELECT name, state, team FROM players WHERE room=? AND id=?", code, player_id)
+        if p:
+            log_event(
+                code,
+                "answer",
+                {"name": p[0]["name"], "state": p[0]["state"], "team": p[0]["team"], "q_idx": q_idx, "clean": grade["clean"]},
+            )
+        DB.execute("COMMIT")
+    except Exception:
+        DB.execute("ROLLBACK")
+        raise
+    return True
+
+
+async def tick_loop() -> None:
+    while True:
+        await asyncio.sleep(0.25)
+        now = time.time()
+        active_rooms = rows("SELECT code, config FROM rooms WHERE touched > ?", now - 14400)
+        for row in active_rooms:
+            code = row["code"]
+            cfg = json.loads(row["config"])
+            if cfg.get("paused"):
+                continue
+
+            rnd = cfg["round"]
+            phase = cfg["phase"]
+            end = cfg.get("phase_end", 0)
+            changed = False
+
+            if rnd == 1 and phase == "countdown" and end and now >= end:
+                cfg = advance_step(code, cfg, now)
+                changed = True
+                asyncio.create_task(schedule_bots_for_question(code, cfg["q_idx"], cfg["q_duration"]))
+            elif rnd == 1 and phase == "question":
+                players = rows("SELECT id, is_bot, last_seen FROM players WHERE room=?", code)
+                active_ids = {p["id"] for p in players if p["is_bot"] or (now - p["last_seen"]) < 60}
+                if not active_ids:
+                    active_ids = {p["id"] for p in players}
+                ans_ids = {a["player_id"] for a in rows("SELECT player_id FROM answers WHERE room=? AND q_idx=?", code, cfg["q_idx"])}
+                thresh = int(cfg.get("reveal_threshold", 100))
+                elapsed = now - cfg.get("started_at", now)
+                all_done = False
+                if thresh == 100:
+                    all_done = bool(active_ids) and active_ids.issubset(ans_ids) and elapsed >= 1.4
+                elif thresh > 0 and players:
+                    pct_done = (len(ans_ids) / len(players)) * 100.0
+                    min_wait = min(10.0, cfg.get("q_duration", 35) * 0.4)
+                    all_done = pct_done >= thresh and elapsed >= min_wait
+                if (end and now >= end) or all_done:
+                    cfg = transition_to_reveal(code, cfg, now)
+                    changed = True
+            elif rnd == 1 and phase == "reveal" and cfg.get("auto_advance") and end and now >= end:
+                cfg = advance_step(code, cfg, now)
+                changed = True
+                if cfg["phase"] == "question":
+                    asyncio.create_task(schedule_bots_for_question(code, cfg["q_idx"], cfg["q_duration"]))
+            elif rnd == 1 and phase == "podium" and cfg.get("auto_advance") and end and now >= end:
+                cfg = advance_step(code, cfg, now)
+                changed = True
+
+            if changed:
+                await broadcast_room(code, {"kind": "transition", "phase": cfg["phase"], "round": cfg["round"]})
+
+
+@web.middleware
+async def guard(req: web.Request, handler):
+    if req.path.startswith("/ws/"):
+        return await handler(req)
+    if req.method == "POST":
+        origin = req.headers.get("Origin")
+        if origin:
+            origin_host = origin.split("://")[-1].split("/")[0].lower()
+            allowed_hosts = {
+                h.lower()
+                for h in (req.host, req.headers.get("X-Forwarded-Host", "").split(",")[0].strip())
+                if h
+            }
+            if origin_host not in allowed_hosts:
+                raise web.HTTPForbidden(text="Cross-origin POST rejected.")
+        ident = (req.remote, req.path, req.headers.get("X-Player", "")[:64])
+        q = RATE_LIMIT[ident]
+        now = time.monotonic()
+        while q and q[0] < now - 60:
+            q.popleft()
+        ceiling = 1200 if req.path.endswith("/join") else 600
+        if len(q) >= ceiling:
+            raise web.HTTPTooManyRequests(text="Rate limit exceeded; retry shortly.")
+        q.append(now)
+    try:
+        resp = await handler(req)
+    except (ValueError, KeyError, TypeError) as exc:
+        raise web.HTTPBadRequest(text=f"Invalid payload: {exc}") from exc
+    resp.headers.update({
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "Cache-Control": "no-store",
+    })
+    return resp
+
+
+async def api_info(req: web.Request) -> web.Response:
+    return web.json_response({
+        "lanIps": detect_lan_ips(),
+        "port": int(os.getenv("PORT", "8080")),
+        "teams": CONTENT["teams"],
+        "rounds": CONTENT["rounds"],
+    })
+
+
+async def api_create(req: web.Request) -> web.Response:
+    require_host(req)
+    body = await req.json()
+    q_dur = int(body.get("qDuration", 35))
+    require(q_dur in (25, 35, 45, 60), "Duration must be 25, 35, 45, or 60 seconds.")
+    auto_adv = bool(body.get("autoAdvance", True))
+    team_mode = body.get("teamMode", "mixed")
+    require(team_mode in ("mixed", "state_cluster"), "Team mode must be mixed or state_cluster.")
+    reveal_thresh = int(body.get("revealThreshold", 100))
+    require(reveal_thresh in (0, 85, 100), "Threshold must be 0, 85, or 100.")
+    code = secrets.token_hex(3).upper()
+    now = time.time()
+    cfg = {
+        "round": 0,
+        "phase": "lobby",
+        "q_idx": 0,
+        "q_duration": q_dur,
+        "reveal_duration": 7,
+        "podium_duration": 9,
+        "auto_advance": auto_adv,
+        "auto_reveal_all": True,
+        "team_mode": team_mode,
+        "reveal_threshold": reveal_thresh,
+        "paused": False,
+        "started_at": now,
+        "phase_end": 0,
+        "paused_left": 0,
+        "prev_team_ranks": {},
+        "last_burst_id": 0,
+    }
+    DB.execute("INSERT INTO rooms VALUES(?,?,?,?)", (code, json.dumps(cfg), now, now))
+    log_event(code, "room_created", {"code": code, "q_duration": q_dur})
+    return web.json_response({"code": code})
+
+
+async def api_room(req: web.Request) -> web.Response:
+    code = req.match_info["code"].upper()
+    op = req.match_info["op"]
+    cfg = load_room(code)
+
+    if op == "state" and req.method == "GET":
+        view = req.query.get("view", "play")
+        if view == "host":
+            require_host(req)
+        player = get_player(req, code)
+        if player:
+            DB.execute("UPDATE players SET last_seen=? WHERE id=?", (time.time(), player["id"]))
+        return web.json_response(build_snapshot(code, cfg, view=view, player=player))
+
+    if op == "qr" and req.method == "GET":
+        join_url = f"{public_origin(req)}/?room={code}"
+        qr = qrcode.QRCode(border=2, box_size=10, error_correction=qrcode.constants.ERROR_CORRECT_M)
+        qr.add_data(join_url)
+        qr.make(fit=True)
+        img = qr.make_image(fill_color="#243047", back_color="#FFFFFF")
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return web.Response(body=buf.getvalue(), content_type="image/png")
+
+    if op == "export" and req.method == "GET":
+        require_host(req)
+        return export_report(code, cfg, req.query.get("format", "json"))
+
+    if req.method != "POST":
+        raise web.HTTPMethodNotAllowed(req.method, ["POST"])
+
+    body = await req.json()
+    require(isinstance(body, dict), "JSON object expected.")
+    now = time.time()
+
+    if op == "join":
+        state = body.get("state", "")
+        role = body.get("role", "Other") or "Other"
+        raw_name = str(body.get("name", "")).strip()
+        require(state in CONTENT["states"], "Select a valid Indian State/UT.")
+        require(role in CONTENT["roles"], "Select a valid role.")
+
+        existing = get_player(req, code)
+        if existing:
+            DB.execute("UPDATE players SET last_seen=? WHERE id=?", (now, existing["id"]))
+            return web.json_response({"id": existing["id"], "teamIndex": existing["team"], "restored": True})
+
+        name = raw_name[:28] if len(raw_name) >= 2 else f"{state.split()[0]} Delegate"
+        roster = rows("SELECT team, state, role FROM players WHERE room=?", code)
+        assigned_team = assign_team(roster, state, role, cfg.get("team_mode", "mixed"))
+        pid = secrets.token_hex(16)
+        DB.execute(
+            "INSERT INTO players VALUES(?,?,?,?,?,?,?,?,?)",
+            (pid, code, name, state, role, assigned_team, 0, now, now),
+        )
+        log_event(code, "join", {"name": name, "state": state, "role": role, "team": assigned_team})
+        await broadcast_room(code, {"kind": "join", "team": assigned_team, "state": state, "name": name})
+        return web.json_response({"id": pid, "teamIndex": assigned_team, "restored": False})
+
+    if op == "sticker":
+        player = get_player(req, code)
+        if not player:
+            raise web.HTTPUnauthorized(text="Join the room first.")
+        sid = int(body.get("stickerId", 0))
+        sticker = next((s for s in CONTENT["stickers"] if s["id"] == sid), CONTENT["stickers"][0])
+        payload = {
+            "id": secrets.token_hex(4),
+            "stickerId": sticker["id"],
+            "label": sticker["label"],
+            "img": sticker["img"],
+            "playerName": player["name"],
+            "state": player["state"],
+            "teamIndex": player["team"],
+            "ts": now,
+        }
+        await broadcast_sticker(code, payload)
+        return web.json_response({"ok": True})
+
+    if op == "progress":
+        player = get_player(req, code)
+        if not player:
+            raise web.HTTPUnauthorized(text="Join the room first.")
+        q_idx = int(body.get("qIdx", -1))
+        done = max(0, int(body.get("done", 0)))
+        total = max(1, int(body.get("total", 1)))
+        if cfg["round"] == 1 and cfg["phase"] == "question" and q_idx == cfg["q_idx"]:
+            LIVE_PROGRESS[code][q_idx][player["id"]] = (done, total)
+            await broadcast_room(code, {"kind": "progress"})
+        return web.json_response({"ok": True})
+
+    if op == "answer":
+        player = get_player(req, code)
+        if not player:
+            raise web.HTTPUnauthorized(text="Join the room first.")
+        require(cfg["round"] == 1 and cfg["phase"] == "question", "Submissions are closed for this phase.")
+        require(not cfg["paused"], "Session is currently paused by the Moderator.")
+        require(now <= cfg["phase_end"] + 0.8, "Time expired for this mission.")
+
+        q_idx = int(body.get("qIdx", -1))
+        require(q_idx == cfg["q_idx"], "Mission already advanced; refreshing state.")
+        payload = body.get("payload")
+        mistakes = int(body.get("mistakes", 0))
+
+        accepted = record_answer(code, cfg, player["id"], q_idx, payload, mistakes, now)
+        require(accepted, "Mission already completed.")
+        await broadcast_room(code, {"kind": "answer", "qIdx": q_idx, "team": player["team"]})
+        return web.json_response({"ok": True})
+
+    if op == "host":
+        require_host(req)
+        act = body.get("act")
+        if act == "start":
+            require(cfg["round"] == 0 or cfg["phase"] == "lobby", "Already started.")
+            cfg = advance_step(code, cfg, now)
+        elif act == "next":
+            cfg = advance_step(code, cfg, now)
+            if cfg["round"] == 1 and cfg["phase"] == "question":
+                asyncio.create_task(schedule_bots_for_question(code, cfg["q_idx"], cfg["q_duration"]))
+        elif act == "back":
+            if cfg["round"] == 2:
+                cfg.update(round=1, phase="podium", paused=True, paused_left=cfg["podium_duration"], phase_end=0)
+            elif cfg["round"] == 1 and cfg["q_idx"] > 0:
+                cfg.update(q_idx=cfg["q_idx"] - 1, phase="question", paused=False, started_at=now, phase_end=now + cfg["q_duration"])
+            else:
+                cfg.update(round=0, phase="lobby", q_idx=0, paused=False, phase_end=0)
+            save_room(code, cfg)
+        elif act == "reveal":
+            require(cfg["round"] == 1 and cfg["phase"] == "question", "Only active missions can be revealed early.")
+            cfg = transition_to_reveal(code, cfg, now)
+        elif act == "pause":
+            if not cfg["paused"] and cfg["phase_end"]:
+                cfg["paused"] = True
+                cfg["paused_left"] = max(0.0, cfg["phase_end"] - now)
+                save_room(code, cfg)
+        elif act == "resume":
+            if cfg["paused"]:
+                cfg["paused"] = False
+                left = cfg.get("paused_left") or cfg["q_duration"]
+                cfg["phase_end"] = now + left
+                save_room(code, cfg)
+        elif act == "extend":
+            if cfg["paused"]:
+                cfg["paused_left"] = cfg.get("paused_left", 0) + 15
+            elif cfg["phase_end"]:
+                cfg["phase_end"] += 15
+            save_room(code, cfg)
+        elif act == "toggle_auto":
+            cfg["auto_advance"] = not cfg.get("auto_advance", True)
+            if cfg["auto_advance"] and cfg["phase"] in ("reveal", "podium") and not cfg["phase_end"]:
+                dur = cfg["reveal_duration"] if cfg["phase"] == "reveal" else cfg["podium_duration"]
+                cfg["phase_end"] = now + dur
+            save_room(code, cfg)
+        elif act == "set_config":
+            if "teamMode" in body:
+                require(body["teamMode"] in ("mixed", "state_cluster"), "Invalid team mode.")
+                cfg["team_mode"] = body["teamMode"]
+            if "qDuration" in body:
+                qd = int(body["qDuration"])
+                require(qd in (25, 35, 45, 60), "Invalid duration.")
+                cfg["q_duration"] = qd
+            if "revealThreshold" in body:
+                rt = int(body["revealThreshold"])
+                require(rt in (0, 85, 100), "Invalid reveal threshold.")
+                cfg["reveal_threshold"] = rt
+            save_room(code, cfg)
+        elif act == "simulate_bots":
+            count = min(18, max(6, int(body.get("count", 12))))
+            roster = rows("SELECT team, state, role FROM players WHERE room=?", code)
+            available_states = [s for s in CONTENT["states"] if s not in {r["state"] for r in roster}] or list(CONTENT["states"])
+            random.shuffle(available_states)
+            for i in range(count):
+                st = available_states[i % len(available_states)]
+                rl = CONTENT["roles"][i % len(CONTENT["roles"])]
+                t = assign_team(roster, st, rl, cfg.get("team_mode", "mixed"))
+                bid = "bot_" + secrets.token_hex(8)
+                bname = f"{st.split()[0]} (Sim)"
+                DB.execute(
+                    "INSERT INTO players VALUES(?,?,?,?,?,?,?,?,?)",
+                    (bid, code, bname, st, rl, t, 1, now, now),
+                )
+                roster.append({"team": t, "state": st, "role": rl})
+            log_event(code, "simulate_bots", {"count": count})
+            if cfg["round"] == 1 and cfg["phase"] == "question":
+                asyncio.create_task(schedule_bots_for_question(code, cfg["q_idx"], cfg["q_duration"]))
+        elif act == "reset":
+            require(body.get("confirm", "").upper() == code, "Type the exact room code to confirm reset.")
+            for task in BOT_TASKS.pop(code, []):
+                task.cancel()
+            for tbl in ("answers", "team_round_scores", "events", "players"):
+                DB.execute(f"DELETE FROM {tbl} WHERE room=?", (code,))
+            LIVE_STICKERS[code].clear()
+            LIVE_PROGRESS.pop(code, None)
+            cfg.update(round=0, phase="lobby", q_idx=0, paused=False, phase_end=0, paused_left=0, prev_team_ranks={}, last_burst_id=0)
+            save_room(code, cfg)
+        else:
+            fail(f"Unknown host action: {act}")
+
+        await broadcast_room(code, {"kind": "host", "act": act})
+        return web.json_response({"ok": True, "config": cfg})
+
+    fail("Unsupported operation.")
+    return web.json_response({})
+
+
+async def ws_handler(req: web.Request) -> web.WebSocketResponse:
+    code = req.match_info["code"].upper()
+    cfg = load_room(code)
+    view = req.query.get("view", "play")
+    pid = req.query.get("player", "")
+    if view == "host" and not is_host(req):
+        raise web.HTTPForbidden(text="Host key required for host stream.")
+
+    ws = web.WebSocketResponse(heartbeat=20.0)
+    await ws.prepare(req)
+
+    client = {"ws": ws, "view": view, "player_id": pid}
+    WS_HUB[code][id(ws)] = client
+
+    try:
+        player = get_player(req, code, pid)
+        if player:
+            DB.execute("UPDATE players SET last_seen=? WHERE id=?", (time.time(), player["id"]))
+        snap = build_snapshot(code, cfg, view=view, player=player)
+        await ws.send_str(json.dumps({"type": "state", "data": snap}))
+
+        async for msg in ws:
+            if msg.type == WSMsgType.TEXT:
+                try:
+                    data = json.loads(msg.data)
+                    if data.get("type") == "ping" and pid:
+                        DB.execute("UPDATE players SET last_seen=? WHERE id=?", (time.time(), pid))
+                        await ws.send_str(json.dumps({"type": "pong", "t": time.time()}))
+                except Exception:
+                    pass
+            elif msg.type == WSMsgType.ERROR:
+                break
+    finally:
+        WS_HUB[code].pop(id(ws), None)
+    return ws
+
+
+def clean_cell(v: Any) -> Any:
+    return "'" + v if isinstance(v, str) and v.lstrip().startswith(("=", "+", "-", "@")) else v
+
+
+def export_report(code: str, cfg: dict[str, Any], fmt: str) -> web.Response:
+    snap = build_snapshot(code, cfg, view="host")
+    data = {
+        "Summary": [{
+            "room": code,
+            "round": cfg["round"],
+            "phase": cfg["phase"],
+            "participants": snap["stats"]["totalPlayers"],
+            "unique_states": snap["stats"]["uniqueStates"],
+        }],
+        "TeamStandings": [
+            {
+                "rank": t["rank"],
+                "team": t["name"],
+                "mascot": t["mascot"],
+                "members": t["memberCount"],
+                "unique_states": t["uniqueStates"],
+                "score": t["score"],
+                "avg_accuracy_pct": t["avgAccuracyPct"],
+                "avg_response_ms": t["avgResponseMs"],
+            }
+            for t in snap["leaderboard"]
+        ],
+        "MissionTelemetry": snap["analytics"]["questions"] if snap["analytics"] else [],
+        "StateCoverage": [{"state": k, "participants": v} for k, v in sorted(snap["analytics"]["statesMap"].items())],
+    }
+
+    out = io.BytesIO()
+    if fmt == "json":
+        out.write(json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"))
+    elif fmt == "csv":
+        s = io.StringIO()
+        w = csv.writer(s)
+        w.writerow(["section", "record", "field", "value"])
+        for sec, rs in data.items():
+            for i, row in enumerate(rs, 1):
+                for k, v in row.items():
+                    w.writerow([sec, i, k, clean_cell(v)])
+        out.write(s.getvalue().encode("utf-8-sig"))
+    elif fmt == "xlsx":
+        wb = Workbook()
+        wb.remove(wb.active)
+        for sec, rs in data.items():
+            ws = wb.create_sheet(sec[:31])
+            if rs:
+                ws.append(list(rs[0].keys()))
+                for row in rs:
+                    ws.append([clean_cell(v) for v in row.values()])
+                ws.freeze_panes = "A2"
+        wb.save(out)
+    elif fmt == "pdf":
+        styles = getSampleStyleSheet()
+        story = [Paragraph(f"VSK PLAY — Arcade Rush Session Report ({code})", styles["Title"])]
+        for sec, rs in data.items():
+            story.append(Paragraph(sec, styles["Heading2"]))
+            for row in rs:
+                line = " · ".join(f"{k}: {v}" for k, v in row.items())
+                story.extend([Paragraph(escape(line), styles["BodyText"]), Spacer(1, 4)])
+        SimpleDocTemplate(out).build(story)
+    else:
+        fail("Unsupported report format.")
+
+    return web.Response(
+        body=out.getvalue(),
+        headers={"Content-Disposition": f"attachment; filename=VSK-PLAY-{code}.{fmt}"},
+    )
+
+
+async def index(req: web.Request) -> web.Response:
+    return web.FileResponse(BASE / "public" / "index.html")
+
+
+async def healthz(req: web.Request) -> web.Response:
+    DB.execute("SELECT 1").fetchone()
+    return web.json_response({"status": "ok", "service": "vsk-play"})
+
+
+async def content_handler(req: web.Request) -> web.Response:
+    return web.json_response(CONTENT)
+
+
+async def on_startup(app: web.Application) -> None:
+    app["ticker"] = asyncio.create_task(tick_loop())
+
+
+async def on_cleanup(app: web.Application) -> None:
+    app["ticker"].cancel()
+    for tasks in BOT_TASKS.values():
+        for t in tasks:
+            t.cancel()
+
+
+def create_app() -> web.Application:
+    app = web.Application(middlewares=[guard], client_max_size=32768)
+    app.on_startup.append(on_startup)
+    app.on_cleanup.append(on_cleanup)
+
+    app.router.add_get("/", index)
+    app.router.add_get("/healthz", healthz)
+    app.router.add_get("/data/content.json", content_handler)
+    app.router.add_get("/api/info", api_info)
+    app.router.add_post("/api/create", api_create)
+    app.router.add_route("*", "/api/{code}/{op}", api_room)
+    app.router.add_get("/ws/{code}", ws_handler)
+
+    app.router.add_static("/assets", BASE / "public" / "assets")
+    app.router.add_static("/fonts", BASE / "public" / "fonts")
+    app.router.add_static("/css", BASE / "public" / "css")
+    app.router.add_static("/js", BASE / "public" / "js")
+    return app
+
+
+if __name__ == "__main__":
+    if not os.getenv("VSK_HOST_KEY"):
+        print(f"VSK PLAY Moderator Key: {HOST_KEY}", flush=True)
+    host_bind = os.getenv("BIND", "127.0.0.1")
+    port = int(os.getenv("PORT", "8080"))
+    web.run_app(create_app(), host=host_bind, port=port)
